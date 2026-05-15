@@ -1,0 +1,224 @@
+"""
+Linear Mixed-Effects Model (LMM) for EMA wellbeing/mood/anxiety/focus.
+
+Matches LLM.R's specification:
+  - 12 behavior variables are decomposed into within-person (_wp) and
+    between-person (_bp) components, exactly as in LLM.R.
+  - Two model specs per outcome:
+        wp_bp     : y ~ wp + bp + (1|id)            (matches LLM.R model_wp_bp)
+        adjusted  : y ~ wp + bp + demographics      (matches LLM.R model_adjusted)
+                       + time_day + (1|id)
+
+Notes vs LLM.R:
+  - `time` in the CSV is a date string (YYYY-MM-DD). LLM.R passes it to lmer
+    as a character, which expands to one dummy per unique day. Here we use
+    `time_day` = days since the first observation — a single linear trend
+    coefficient — which is the conventional treatment of calendar time and
+    yields a readable coefficient table. Set USE_TIME_DAY=False to drop time.
+
+Evaluation:
+  - 5-fold GroupKFold by Study ID for honest predictive RMSE/MAE/R²
+    (no participant appears in both train and test).
+  - Inference fit (coefficients, summary, variance components) is on the
+    full data — same as LLM.R.
+
+Outputs (LLMonly_results.xlsx):
+  summary               — mean ± SD of RMSE/MAE/R² per (outcome, model)
+  per_fold              — raw fold-level metrics per (outcome, model)
+  coefficients          — fixed-effect estimates/SE/z/p/CI per (outcome, model, term)
+  variance_components   — σ²_b, σ², ICC, n_obs, n_groups per (outcome, model)
+Also LLMonly_summaries.txt — full statsmodels summary() per (outcome, model).
+"""
+
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GroupKFold
+from statsmodels.regression.mixed_linear_model import MixedLM
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
+
+DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
+OUTPUT_XLSX = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLMonly_results.xlsx"
+OUTPUT_TXT = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLMonly_summaries.txt"
+
+CLUSTER_COL = "Study ID"
+TIME_COL = "time"
+USE_TIME_DAY = True
+N_SPLITS = 5
+
+BEHAVIOR_VARS = [
+    "exercise", "mealsquantity", "mealsquality", "water",
+    "phonescreentime", "social", "gratitude",
+    "liquor", "marijuana", "tobacco",
+    "sleepquantity", "sleepquality",
+]
+DEMOGRAPHIC_COVARIATES = [
+    "Age", "Gender", "Ethnicity", "Fam_Status (SES)", "WE Status",
+]
+OUTCOMES = ["wellbeing", "mood", "anxiety", "focus"]
+
+WP_BP_PREDICTORS = (
+    [f"{v}_wp" for v in BEHAVIOR_VARS] + [f"{v}_bp" for v in BEHAVIOR_VARS]
+)
+ADJUSTED_EXTRA = DEMOGRAPHIC_COVARIATES + (["time_day"] if USE_TIME_DAY else [])
+MODEL_SPECS = {
+    "wp_bp":    WP_BP_PREDICTORS,
+    "adjusted": WP_BP_PREDICTORS + ADJUSTED_EXTRA,
+}
+
+
+def add_wp_bp(df):
+    """Within-person and between-person decomposition of behavior variables."""
+    for v in BEHAVIOR_VARS:
+        person_mean = df.groupby(CLUSTER_COL)[v].transform("mean")
+        df[f"{v}_bp"] = person_mean
+        df[f"{v}_wp"] = df[v] - person_mean
+    return df
+
+
+def add_time_day(df):
+    """Numeric days since first observation (single linear calendar-time trend)."""
+    t = pd.to_datetime(df[TIME_COL], errors="coerce")
+    df["time_day"] = (t - t.min()).dt.days
+    return df
+
+
+def _metrics(y_true, y_pred):
+    return {
+        "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+        "mae":  float(mean_absolute_error(y_true, y_pred)),
+        "r2":   float(r2_score(y_true, y_pred)),
+    }
+
+
+def fit_lmm(X_df, y, groups):
+    X_const = sm.add_constant(X_df, has_constant="add")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        fit = MixedLM(endog=y, exog=X_const, groups=groups).fit(
+            method="lbfgs", reml=True
+        )
+    return fit
+
+
+def predict_lmm(fit, X_df):
+    """Fixed-effects-only prediction (b_i = 0 for held-out participants)."""
+    X_const = sm.add_constant(X_df, has_constant="add")
+    return fit.predict(exog=X_const)
+
+
+def cv_outcome_model(work, outcome, model_name, predictors):
+    X_df = work[predictors]
+    y = work[outcome].to_numpy()
+    clusters = work[CLUSTER_COL].astype(str).reset_index(drop=True)
+    gkf = GroupKFold(n_splits=N_SPLITS)
+    rows = []
+    for fold, (tr, te) in enumerate(gkf.split(X_df, y, groups=clusters), start=1):
+        fit = fit_lmm(X_df.iloc[tr], y[tr], clusters.iloc[tr])
+        y_pred = predict_lmm(fit, X_df.iloc[te])
+        m = _metrics(y[te], y_pred)
+        rows.append({"outcome": outcome, "model": model_name, "fold": fold, **m})
+        print(f"  [{outcome} / {model_name}] fold {fold}/{N_SPLITS} — "
+              f"R²={m['r2']:.3f}  RMSE={m['rmse']:.3f}  MAE={m['mae']:.3f}")
+    return rows
+
+
+def inference_outcome_model(work, outcome, model_name, predictors):
+    X_df = work[predictors]
+    y = work[outcome].to_numpy()
+    clusters = work[CLUSTER_COL].astype(str).reset_index(drop=True)
+
+    fit = fit_lmm(X_df, y, clusters)
+    ci = fit.conf_int()
+
+    is_fixed = ~fit.params.index.str.contains("Group", case=False)
+    coef_df = pd.DataFrame({
+        "outcome":   outcome,
+        "model":     model_name,
+        "term":      fit.params.index[is_fixed],
+        "estimate":  fit.params.values[is_fixed],
+        "std_error": fit.bse.values[is_fixed],
+        "z":         fit.tvalues.values[is_fixed],
+        "p_value":   fit.pvalues.values[is_fixed],
+        "ci_low":    ci[0].values[is_fixed],
+        "ci_high":   ci[1].values[is_fixed],
+    })
+
+    sigma2_b = float(fit.cov_re.iloc[0, 0]) if fit.cov_re is not None else np.nan
+    sigma2_resid = float(fit.scale)
+    icc = (sigma2_b / (sigma2_b + sigma2_resid)
+           if (sigma2_b + sigma2_resid) > 0 else np.nan)
+    var_df = pd.DataFrame([{
+        "outcome": outcome,
+        "model": model_name,
+        "random_intercept_var": sigma2_b,
+        "residual_var": sigma2_resid,
+        "ICC": icc,
+        "n_obs": int(len(y)),
+        "n_groups": int(clusters.nunique()),
+    }])
+    return fit, coef_df, var_df
+
+
+def summarize(fold_df):
+    return (fold_df.groupby(["outcome", "model"])
+                   .agg(rmse_mean=("rmse", "mean"), rmse_sd=("rmse", "std"),
+                        mae_mean=("mae", "mean"),   mae_sd=("mae", "std"),
+                        r2_mean=("r2", "mean"),     r2_sd=("r2", "std"))
+                   .reset_index())
+
+
+def main():
+    if not os.path.exists(DATA_PATH):
+        raise FileNotFoundError(f"Missing input data: {DATA_PATH}")
+    df = pd.read_csv(DATA_PATH)
+    print(f"Loaded {len(df)} rows, {df[CLUSTER_COL].nunique()} participants")
+
+    df = add_wp_bp(df)
+    if USE_TIME_DAY:
+        df = add_time_day(df)
+
+    all_folds, all_coefs, all_vars = [], [], []
+    summaries_text = []
+
+    for outcome in OUTCOMES:
+        for model_name, predictors in MODEL_SPECS.items():
+            print(f"\n=== Outcome: {outcome} | Model: {model_name} ===")
+            cols_needed = [CLUSTER_COL, outcome] + predictors
+            work = df[cols_needed].dropna().reset_index(drop=True)
+
+            all_folds.extend(cv_outcome_model(work, outcome, model_name, predictors))
+
+            fit, coef_df, var_df = inference_outcome_model(
+                work, outcome, model_name, predictors
+            )
+            all_coefs.append(coef_df)
+            all_vars.append(var_df)
+            summaries_text.append(
+                f"\n{'='*70}\nOutcome: {outcome} | Model: {model_name}"
+                f"\n{'='*70}\n{fit.summary()}\n"
+            )
+
+    fold_df    = pd.DataFrame(all_folds)
+    coef_df    = pd.concat(all_coefs, ignore_index=True)
+    var_df     = pd.concat(all_vars, ignore_index=True)
+    summary_df = summarize(fold_df)
+
+    with pd.ExcelWriter(OUTPUT_XLSX, engine="openpyxl") as writer:
+        summary_df.to_excel(writer, sheet_name="summary",             index=False)
+        fold_df.to_excel(writer,    sheet_name="per_fold",            index=False)
+        coef_df.to_excel(writer,    sheet_name="coefficients",        index=False)
+        var_df.to_excel(writer,     sheet_name="variance_components", index=False)
+
+    with open(OUTPUT_TXT, "w") as f:
+        f.write("\n".join(summaries_text))
+
+    print(f"\nResults written to {OUTPUT_XLSX}")
+    print(f"Full summaries written to {OUTPUT_TXT}")
+
+
+if __name__ == "__main__":
+    main()

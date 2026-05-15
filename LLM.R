@@ -1,10 +1,14 @@
-library(dplyr)
+
 install.packages("lmerTest")   # run once
 install.packages("performance")   # run once
+install.packages("writexl")   # run once
+
+library(dplyr)
 library(lmerTest)
 library(performance)
+library(writexl)
 
-after_imputation = read.csv('C:\\Others\\EIC-Code\\00-Python\\2024-03 EMA_UV_ML\\sameday_after_imputation_regression.csv')
+after_imputation = read.csv('/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv')
 
 after_imputation <- after_imputation %>%
   rename(id = Study.ID)
@@ -31,68 +35,113 @@ data_ml <- after_imputation %>%
   ) %>%
   ungroup()
 
-
 #"wellbeing"        "mood"           "anxiety"          "focus"
-#run the model
-model_wp_bp <- lmer(
-  wellbeing ~ 
-    exercise_wp + mealsquantity_wp + mealsquality_wp +
-    water_wp + phonescreentime_wp + social_wp + gratitude_wp +
-    liquor_wp + marijuana_wp + tobacco_wp + sleepquantity_wp + sleepquality_wp +
-    
-    exercise_bp + mealsquantity_bp + mealsquality_bp +
-    water_bp + phonescreentime_bp + social_bp + gratitude_bp +
-    liquor_bp + marijuana_bp + tobacco_bp + sleepquantity_bp + sleepquality_bp +
-    
-    (1 | id),
-  data = data_ml,
-  REML = TRUE
+outcomes <- c("wellbeing", "mood", "anxiety", "focus")
+
+wp_terms <- paste0(behavior_vars, "_wp")
+bp_terms <- paste0(behavior_vars, "_bp")
+covariates <- c("Age", "Gender", "Ethnicity", "Fam_Status..SES.", "WE.Status", "time")
+
+results_wp_bp    <- list()
+results_adjusted <- list()
+metrics_rows     <- list()
+fixed_effect_rows <- list()
+
+extract_fixed_effects <- function(model, outcome_name, model_name) {
+  coefs <- as.data.frame(summary(model)$coefficients)
+  coefs$term <- rownames(coefs)
+  rownames(coefs) <- NULL
+  data.frame(
+    outcome   = outcome_name,
+    model     = model_name,
+    term      = coefs$term,
+    estimate  = coefs[, "Estimate"],
+    std_error = coefs[, "Std. Error"],
+    df        = if ("df" %in% colnames(coefs)) coefs[, "df"] else NA_real_,
+    t_value   = coefs[, "t value"],
+    p_value   = if ("Pr(>|t|)" %in% colnames(coefs)) coefs[, "Pr(>|t|)"] else NA_real_,
+    stringsAsFactors = FALSE
+  )
+}
+
+for (outcome in outcomes) {
+  cat("\n\n=====================================================\n")
+  cat("Outcome:", outcome, "\n")
+  cat("=====================================================\n")
+
+  #run the model (no covariates)
+  formula_wp_bp <- reformulate(
+    termlabels = c(wp_terms, bp_terms, "(1 | id)"),
+    response   = outcome
+  )
+  model_wp_bp <- lmer(formula_wp_bp, data = data_ml, REML = TRUE)
+
+  cat("\n--- model_wp_bp (", outcome, ") ---\n", sep = "")
+  print(summary(model_wp_bp))
+
+  resid_wp_bp <- residuals(model_wp_bp)
+  rmse <- sqrt(mean(resid_wp_bp^2, na.rm = TRUE))
+  mae  <- mean(abs(resid_wp_bp), na.rm = TRUE)
+
+  cat("RMSE:", rmse, "\n")
+  cat("MAE :", mae, "\n")
+  r2_wp_bp <- r2(model_wp_bp)
+  print(r2_wp_bp)
+
+  results_wp_bp[[outcome]] <- list(model = model_wp_bp, rmse = rmse, mae = mae)
+
+  metrics_rows[[length(metrics_rows) + 1]] <- data.frame(
+    outcome         = outcome,
+    model           = "wp_bp",
+    rmse            = rmse,
+    mae             = mae,
+    r2_marginal     = as.numeric(r2_wp_bp$R2_marginal),
+    r2_conditional  = as.numeric(r2_wp_bp$R2_conditional),
+    stringsAsFactors = FALSE
+  )
+  fixed_effect_rows[[length(fixed_effect_rows) + 1]] <-
+    extract_fixed_effects(model_wp_bp, outcome, "wp_bp")
+
+  #add covariates
+  formula_adjusted <- reformulate(
+    termlabels = c(wp_terms, bp_terms, covariates, "(1 | id)"),
+    response   = outcome
+  )
+  model_adjusted <- lmer(formula_adjusted, data = data_ml, REML = TRUE)
+
+  cat("\n--- model_adjusted (", outcome, ") ---\n", sep = "")
+  print(summary(model_adjusted))
+
+  resid_adjusted <- residuals(model_adjusted)
+  rmse <- sqrt(mean(resid_adjusted^2, na.rm = TRUE))
+  mae  <- mean(abs(resid_adjusted), na.rm = TRUE)
+
+  cat("RMSE:", rmse, "\n")
+  cat("MAE :", mae, "\n")
+  r2_adjusted <- r2(model_adjusted)
+  print(r2_adjusted)
+
+  results_adjusted[[outcome]] <- list(model = model_adjusted, rmse = rmse, mae = mae)
+
+  metrics_rows[[length(metrics_rows) + 1]] <- data.frame(
+    outcome         = outcome,
+    model           = "adjusted",
+    rmse            = rmse,
+    mae             = mae,
+    r2_marginal     = as.numeric(r2_adjusted$R2_marginal),
+    r2_conditional  = as.numeric(r2_adjusted$R2_conditional),
+    stringsAsFactors = FALSE
+  )
+  fixed_effect_rows[[length(fixed_effect_rows) + 1]] <-
+    extract_fixed_effects(model_adjusted, outcome, "adjusted")
+}
+
+metrics_df       <- do.call(rbind, metrics_rows)
+fixed_effects_df <- do.call(rbind, fixed_effect_rows)
+
+output_path <- "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLM_results.xlsx"
+write_xlsx(
+  list(metrics = metrics_df, fixed_effects = fixed_effects_df),
+  path = output_path
 )
-
-summary(model_wp_bp)
-
-#calculate Rmse AND M
-pred <- predict(model_wp_bp) # Predicted values from the multilevel model
-obs <- after_imputation$wellbeing # Observed values
-
-# RMSE
-rmse <- sqrt(mean((obs - pred)^2, na.rm = TRUE))
-# MAE
-mae <- mean(abs(obs - pred), na.rm = TRUE)
-
-rmse
-mae
-r2(model_wp_bp)
-
-
-#"Age"  "Gender"  "Ethnicity"  "Fam_Status..SES." "WE.Status" 
-#add covariates
-model_adjusted <- lmer(
-  wellbeing ~ 
-
-    exercise_wp + mealsquantity_wp + mealsquality_wp +
-    water_wp + phonescreentime_wp + social_wp + gratitude_wp +
-    liquor_wp + marijuana_wp + tobacco_wp + sleepquantity_wp + sleepquality_wp +
-    
-    exercise_bp + mealsquantity_bp + mealsquality_bp +
-    water_bp + phonescreentime_bp + social_bp + gratitude_bp +
-    liquor_bp + marijuana_bp + tobacco_bp + sleepquantity_bp + sleepquality_bp +
-    
-    Age + Gender + Ethnicity + Fam_Status..SES. + WE.Status + time +
-    (1 | id),
-  data = data_ml,
-  REML = TRUE
-)
-
-summary(model_adjusted)
-pred <- predict(model_adjusted) # Predicted values from the multilevel model
-obs <- after_imputation$wellbeing # Observed values
-
-# RMSE
-rmse <- sqrt(mean((obs - pred)^2, na.rm = TRUE))
-# MAE
-mae <- mean(abs(obs - pred), na.rm = TRUE)
-
-rmse
-mae
-r2(model_adjusted)
+cat("\nResults written to:", normalizePath(output_path), "\n")
