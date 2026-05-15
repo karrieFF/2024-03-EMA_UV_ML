@@ -78,14 +78,14 @@ def shap_stats(tree_model, X):
 
     return mean_abs, mean_signed, np.array(corrs)
 
-DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
-OUTPUT_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/MERF_results.xlsx"
+DATA_PATH = r"C:\Code\2024-03-EMA_UV_ML\data\sameday_after_imputation_regression.csv"
+OUTPUT_PATH = r"C:\Code\2024-03-EMA_UV_ML\results\MERF_results.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
 TIME_FEATURES = ["day_index"]
 N_SPLITS = 5
-RF_N_ESTIMATORS = 300
+RF_N_ESTIMATORS = 100  # Reduced from 300 for SHAP speedup.
 MERF_MAX_ITER = 20
 RANDOM_STATE = 42
 
@@ -145,14 +145,30 @@ def fit_eval_rf(X_train, y_train, X_test, y_test):
     return _metrics(y_test, y_pred), rf
 
 
+def fit_final_merf(X, y, Z, clusters):
+    """Fit the final MERF model on all available rows for SHAP."""
+    merf = MERF(
+        fixed_effects_model=RandomForestRegressor(
+            n_estimators=RF_N_ESTIMATORS, random_state=RANDOM_STATE, n_jobs=-1
+        ),
+        max_iterations=MERF_MAX_ITER,
+    )
+    merf.fit(X, Z, clusters, y)
+    return merf
+
+
 def run_outcome(df, outcome):
-    """GroupKFold CV for one outcome. Returns fold rows + importances.
+    """GroupKFold CV for one outcome. Returns fold rows + final importances.
 
     Uses raw behavior variables + precomputed time features as predictors;
     no _wp/_bp decomposition; the ML model focuses on raw behavioral
     predictors for cold-start prediction in unseen participants. MERF
     includes participant-level random intercepts during training, but
     these are not available for held-out participants under GroupKFold.
+
+    SHAP is computed once after CV, using a final MERF fit on all rows for
+    this outcome. This avoids repeating the expensive SHAP calculation for
+    every fold.
     """
     work = df[[CLUSTER_COL, outcome] + PREDICTORS].dropna().reset_index(drop=True)
     X = work[PREDICTORS].to_numpy()
@@ -162,63 +178,38 @@ def run_outcome(df, outcome):
 
     gkf = GroupKFold(n_splits=N_SPLITS)
     fold_rows = []
-    fold_importance_rows = []
-    merf_abs_folds, merf_signed_folds, merf_corr_folds = [], [], []
-    rf_abs_folds,   rf_signed_folds,   rf_corr_folds   = [], [], []
 
     for fold, (tr, te) in enumerate(gkf.split(X, y, groups=clusters), start=1):
         X_train, X_test = X[tr], X[te]
         clusters_tr = clusters.iloc[tr].reset_index(drop=True)
         clusters_te = clusters.iloc[te].reset_index(drop=True)
 
-        merf_m, merf_model = fit_eval_merf(
+        merf_m, _ = fit_eval_merf(
             X_train, y[tr], Z[tr], clusters_tr,
             X_test,  y[te], Z[te], clusters_te,
         )
-        rf_m, rf_model = fit_eval_rf(X_train, y[tr], X_test, y[te])
+        rf_m, _ = fit_eval_rf(X_train, y[tr], X_test, y[te])
 
         fold_rows.append({"outcome": outcome, "fold": fold, "model": "MERF", **merf_m})
         fold_rows.append({"outcome": outcome, "fold": fold, "model": "RF",   **rf_m})
 
-        merf_abs, merf_sgn, merf_corr = shap_stats(merf_model.trained_fe_model, X_test)
-        rf_abs,   rf_sgn,   rf_corr   = shap_stats(rf_model, X_test)
-        merf_abs_folds.append(merf_abs);    merf_signed_folds.append(merf_sgn);    merf_corr_folds.append(merf_corr)
-        rf_abs_folds.append(rf_abs);        rf_signed_folds.append(rf_sgn);        rf_corr_folds.append(rf_corr)
-
-        for feat, ma, ms, mc, ra, rs, rc in zip(
-            PREDICTORS, merf_abs, merf_sgn, merf_corr, rf_abs, rf_sgn, rf_corr
-        ):
-            fold_importance_rows.append({
-                "outcome": outcome, "fold": fold, "feature": feat,
-                "merf_shap_importance": float(ma), "merf_shap_signed": float(ms),
-                "merf_shap_corr":       float(mc),
-                "rf_shap_importance":   float(ra), "rf_shap_signed":   float(rs),
-                "rf_shap_corr":         float(rc),
-            })
-
         print(f"  [{outcome}] fold {fold}/{N_SPLITS} — "
               f"MERF R²={merf_m['r2']:.3f}, RF R²={rf_m['r2']:.3f}")
 
-    merf_importances = np.nanmean(np.stack(merf_abs_folds),    axis=0)
-    rf_importances   = np.nanmean(np.stack(rf_abs_folds),      axis=0)
-    merf_signed      = np.nanmean(np.stack(merf_signed_folds), axis=0)
-    rf_signed        = np.nanmean(np.stack(rf_signed_folds),   axis=0)
-    merf_corr        = np.nanmean(np.stack(merf_corr_folds),   axis=0)
-    rf_corr          = np.nanmean(np.stack(rf_corr_folds),     axis=0)
+    print(f"  [{outcome}] fitting final MERF for SHAP on {len(work)} rows ...")
+    final_merf = fit_final_merf(X, y, Z, clusters.reset_index(drop=True))
+    merf_importances, merf_signed, merf_corr = shap_stats(final_merf.trained_fe_model, X)
 
     importance_rows = [
         {"outcome": outcome, "feature": feat,
          "merf_shap_importance": float(mi), "merf_shap_signed": float(ms),
-         "merf_shap_corr":       float(mc),
-         "rf_shap_importance":   float(ri), "rf_shap_signed":   float(rs),
-         "rf_shap_corr":         float(rc)}
-        for feat, mi, ms, mc, ri, rs, rc in zip(
+         "merf_shap_corr":       float(mc)}
+        for feat, mi, ms, mc in zip(
             PREDICTORS,
             merf_importances, merf_signed, merf_corr,
-            rf_importances,   rf_signed,   rf_corr,
         )
     ]
-    return fold_rows, importance_rows, fold_importance_rows
+    return fold_rows, importance_rows
 
 
 def summarize(fold_df):
@@ -239,24 +230,20 @@ def main():
 
     all_folds = []
     all_importances = []
-    all_fold_importances = []
     for outcome in OUTCOMES:
         print(f"\n=== Outcome: {outcome} ===")
-        fold_rows, imp_rows, fold_imp_rows = run_outcome(df, outcome)
+        fold_rows, imp_rows = run_outcome(df, outcome)
         all_folds.extend(fold_rows)
         all_importances.extend(imp_rows)
-        all_fold_importances.extend(fold_imp_rows)
 
     fold_df = pd.DataFrame(all_folds)
     importance_df = pd.DataFrame(all_importances)
-    fold_importance_df = pd.DataFrame(all_fold_importances)
     summary_df = summarize(fold_df)
 
     with pd.ExcelWriter(OUTPUT_PATH, engine="openpyxl") as writer:
         summary_df.to_excel(writer,         sheet_name="summary",          index=False)
         fold_df.to_excel(writer,            sheet_name="per_fold",         index=False)
         importance_df.to_excel(writer,      sheet_name="importances",      index=False)
-        fold_importance_df.to_excel(writer, sheet_name="fold_importances", index=False)
 
     print(f"\nResults written to {OUTPUT_PATH}")
 
