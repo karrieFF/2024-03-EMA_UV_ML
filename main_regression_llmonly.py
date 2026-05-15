@@ -4,17 +4,21 @@ Linear Mixed-Effects Model (LMM) for EMA wellbeing/mood/anxiety/focus.
 Matches LLM.R's specification:
   - 12 behavior variables are decomposed into within-person (_wp) and
     between-person (_bp) components, exactly as in LLM.R.
-  - Two model specs per outcome:
+  - Three model specs per outcome:
         wp_bp     : y ~ wp + bp + (1|id)            (matches LLM.R model_wp_bp)
         adjusted  : y ~ wp + bp + demographics      (matches LLM.R model_adjusted)
-                       + time_day + (1|id)
+                       + day_index + (1|id)
+        lag1_wp_bp:
+                    y_t ~ behavior_t-1_wp + behavior_t-1_bp + (1|id)
+        lag1_adjusted:
+                    y_t ~ behavior_t-1_wp + behavior_t-1_bp
+                          + demographics + day_index + (1|id)
 
 Notes vs LLM.R:
   - `time` in the CSV is a date string (YYYY-MM-DD). LLM.R passes it to lmer
     as a character, which expands to one dummy per unique day. Here we use
-    `time_day` = days since the first observation — a single linear trend
-    coefficient — which is the conventional treatment of calendar time and
-    yields a readable coefficient table. Set USE_TIME_DAY=False to drop time.
+    `day_index` = days since each participant's first observation — a single
+    within-person linear trend coefficient. Set USE_DAY_INDEX=False to drop time.
 
 Evaluation:
   - 5-fold GroupKFold by Study ID for honest predictive RMSE/MAE/R²
@@ -46,7 +50,8 @@ OUTPUT_TXT = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLMonly_summaries.txt
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
-USE_TIME_DAY = True
+USE_DAY_INDEX = True
+LAG_DAYS = 1
 N_SPLITS = 5
 
 BEHAVIOR_VARS = [
@@ -63,10 +68,16 @@ OUTCOMES = ["wellbeing", "mood", "anxiety", "focus"]
 WP_BP_PREDICTORS = (
     [f"{v}_wp" for v in BEHAVIOR_VARS] + [f"{v}_bp" for v in BEHAVIOR_VARS]
 )
-ADJUSTED_EXTRA = DEMOGRAPHIC_COVARIATES + (["time_day"] if USE_TIME_DAY else [])
+LAGGED_WP_BP_PREDICTORS = (
+    [f"{v}_lag{LAG_DAYS}_wp" for v in BEHAVIOR_VARS]
+    + [f"{v}_lag{LAG_DAYS}_bp" for v in BEHAVIOR_VARS]
+)
+ADJUSTED_EXTRA = DEMOGRAPHIC_COVARIATES + (["day_index"] if USE_DAY_INDEX else [])
 MODEL_SPECS = {
-    "wp_bp":    WP_BP_PREDICTORS,
-    "adjusted": WP_BP_PREDICTORS + ADJUSTED_EXTRA,
+    "wp_bp":         WP_BP_PREDICTORS,
+    "adjusted":      WP_BP_PREDICTORS + ADJUSTED_EXTRA,
+    "lag1_wp_bp":    LAGGED_WP_BP_PREDICTORS,
+    "lag1_adjusted": LAGGED_WP_BP_PREDICTORS + ADJUSTED_EXTRA,
 }
 
 
@@ -79,10 +90,26 @@ def add_wp_bp(df):
     return df
 
 
-def add_time_day(df):
-    """Numeric days since first observation (single linear calendar-time trend)."""
+def add_day_index(df):
+    """Numeric days since each participant's first observation."""
     t = pd.to_datetime(df[TIME_COL], errors="coerce")
-    df["time_day"] = (t - t.min()).dt.days
+    first_obs = df.groupby(CLUSTER_COL)[TIME_COL].transform(
+        lambda s: pd.to_datetime(s, errors="coerce").min()
+    )
+    df["day_index"] = (t - first_obs).dt.days.astype(float)
+    return df
+
+
+def add_lagged_behaviors(df, lag=LAG_DAYS):
+    """Add previous-day behavior predictors and decompose into _wp/_bp."""
+    df[TIME_COL] = pd.to_datetime(df[TIME_COL], errors="coerce")
+    df = df.sort_values([CLUSTER_COL, TIME_COL]).reset_index(drop=True)
+    for v in BEHAVIOR_VARS:
+        lag_col = f"{v}_lag{lag}"
+        df[lag_col] = df.groupby(CLUSTER_COL)[v].shift(lag)
+        person_mean = df.groupby(CLUSTER_COL)[lag_col].transform("mean")
+        df[f"{lag_col}_bp"] = person_mean
+        df[f"{lag_col}_wp"] = df[lag_col] - person_mean
     return df
 
 
@@ -178,8 +205,9 @@ def main():
     print(f"Loaded {len(df)} rows, {df[CLUSTER_COL].nunique()} participants")
 
     df = add_wp_bp(df)
-    if USE_TIME_DAY:
-        df = add_time_day(df)
+    if USE_DAY_INDEX:
+        df = add_day_index(df)
+    df = add_lagged_behaviors(df)
 
     all_folds, all_coefs, all_vars = [], [], []
     summaries_text = []
