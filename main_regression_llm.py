@@ -42,18 +42,26 @@ Validation:
     participants) is the question instead, switch to row-level KFold —
     that is the regime where the random intercept actually contributes.
 
+Default mode compares plain Random Forest vs Mixed-Effects Random Forest
+and computes SHAP importance for both final models. Set RUN_SHAP=False
+for a faster performance-only run.
+
 Requires:
-    pip install merf scikit-learn pandas numpy openpyxl shap
+    pip install merf scikit-learn statsmodels pandas numpy openpyxl shap
 """
 
 import os
+import warnings
 import numpy as np
 import pandas as pd
 import shap
+import statsmodels.api as sm
 from merf import MERF
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import GroupKFold
+from statsmodels.regression.mixed_linear_model import MixedLM
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
 
 
 def shap_stats(tree_model, X):
@@ -78,16 +86,20 @@ def shap_stats(tree_model, X):
 
     return mean_abs, mean_signed, np.array(corrs)
 
-DATA_PATH = r"C:\Code\2024-03-EMA_UV_ML\data\sameday_after_imputation_regression.csv"
-OUTPUT_PATH = r"C:\Code\2024-03-EMA_UV_ML\results\MERF_results.xlsx"
+DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
+OUTPUT_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/MERF_results_v3.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
 TIME_FEATURES = ["day_index"]
 N_SPLITS = 5
 RF_N_ESTIMATORS = 100  # Reduced from 300 for SHAP speedup.
-MERF_MAX_ITER = 20
+MERF_MAX_ITER = 10 # Reduced from 5 for speedup
 RANDOM_STATE = 42
+RUN_RF = True
+RUN_REML = False
+RUN_MERF = True
+RUN_SHAP = True
 
 BEHAVIOR_VARS = [
     "exercise", "mealsquantity", "mealsquality", "water",
@@ -145,6 +157,23 @@ def fit_eval_rf(X_train, y_train, X_test, y_test):
     return _metrics(y_test, y_pred), rf
 
 
+def fit_eval_reml(X_train, y_train, groups_train, X_test, y_test):
+    """REML linear mixed model with random participant intercept."""
+    X_train_const = sm.add_constant(X_train, has_constant="add")
+    X_test_const = sm.add_constant(X_test, has_constant="add")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        fit = MixedLM(
+            endog=y_train,
+            exog=X_train_const,
+            groups=groups_train,
+        ).fit(method="lbfgs", reml=True)
+
+    y_pred = fit.predict(exog=X_test_const)
+    return _metrics(y_test, y_pred), fit
+
+
 def fit_final_merf(X, y, Z, clusters):
     """Fit the final MERF model on all available rows for SHAP."""
     merf = MERF(
@@ -157,8 +186,17 @@ def fit_final_merf(X, y, Z, clusters):
     return merf
 
 
+def fit_final_rf(X, y):
+    """Fit the final plain RF model on all available rows for SHAP."""
+    rf = RandomForestRegressor(
+        n_estimators=RF_N_ESTIMATORS, random_state=RANDOM_STATE, n_jobs=-1
+    )
+    rf.fit(X, y)
+    return rf
+
+
 def run_outcome(df, outcome):
-    """GroupKFold CV for one outcome. Returns fold rows + final importances.
+    """GroupKFold CV for one outcome. Returns fold rows + optional importances.
 
     Uses raw behavior variables + precomputed time features as predictors;
     no _wp/_bp decomposition; the ML model focuses on raw behavioral
@@ -166,12 +204,12 @@ def run_outcome(df, outcome):
     includes participant-level random intercepts during training, but
     these are not available for held-out participants under GroupKFold.
 
-    SHAP is computed once after CV, using a final MERF fit on all rows for
-    this outcome. This avoids repeating the expensive SHAP calculation for
-    every fold.
+    SHAP is computed on final models fit to all rows for this outcome.
+    For MERF, SHAP explains the fitted fixed-effects random forest.
     """
     work = df[[CLUSTER_COL, outcome] + PREDICTORS].dropna().reset_index(drop=True)
-    X = work[PREDICTORS].to_numpy()
+    X_df = work[PREDICTORS]
+    X = X_df.to_numpy()
     y = work[outcome].to_numpy()
     clusters = work[CLUSTER_COL].astype(str)
     Z = np.ones((len(work), 1))
@@ -181,31 +219,62 @@ def run_outcome(df, outcome):
 
     for fold, (tr, te) in enumerate(gkf.split(X, y, groups=clusters), start=1):
         X_train, X_test = X[tr], X[te]
+        X_train_df, X_test_df = X_df.iloc[tr], X_df.iloc[te]
         clusters_tr = clusters.iloc[tr].reset_index(drop=True)
         clusters_te = clusters.iloc[te].reset_index(drop=True)
 
-        merf_m, _ = fit_eval_merf(
-            X_train, y[tr], Z[tr], clusters_tr,
-            X_test,  y[te], Z[te], clusters_te,
+        metric_parts = []
+
+        if RUN_RF:
+            rf_m, _ = fit_eval_rf(X_train, y[tr], X_test, y[te])
+            fold_rows.append({"outcome": outcome, "fold": fold, "model": "RF", **rf_m})
+            metric_parts.append(f"RF R²={rf_m['r2']:.3f}")
+
+        if RUN_REML:
+            reml_m, _ = fit_eval_reml(
+                X_train_df, y[tr], clusters_tr,
+                X_test_df, y[te],
+            )
+            fold_rows.append({"outcome": outcome, "fold": fold, "model": "REML", **reml_m})
+            metric_parts.append(f"REML R²={reml_m['r2']:.3f}")
+
+        if RUN_MERF:
+            merf_m, _ = fit_eval_merf(
+                X_train, y[tr], Z[tr], clusters_tr,
+                X_test,  y[te], Z[te], clusters_te,
+            )
+            fold_rows.append({"outcome": outcome, "fold": fold, "model": "MERF", **merf_m})
+            metric_parts.append(f"MERF R²={merf_m['r2']:.3f}")
+
+        print(f"  [{outcome}] fold {fold}/{N_SPLITS} - " + ", ".join(metric_parts))
+
+    if not RUN_SHAP:
+        return fold_rows, []
+
+    rf_importances = rf_signed = rf_corr = [np.nan] * len(PREDICTORS)
+    merf_importances = merf_signed = merf_corr = [np.nan] * len(PREDICTORS)
+
+    if RUN_RF:
+        print(f"  [{outcome}] fitting final RF for SHAP on {len(work)} rows ...")
+        final_rf = fit_final_rf(X, y)
+        rf_importances, rf_signed, rf_corr = shap_stats(final_rf, X)
+
+    if RUN_MERF:
+        print(f"  [{outcome}] fitting final MERF for SHAP on {len(work)} rows ...")
+        final_merf = fit_final_merf(X, y, Z, clusters.reset_index(drop=True))
+        merf_importances, merf_signed, merf_corr = shap_stats(
+            final_merf.trained_fe_model, X
         )
-        rf_m, _ = fit_eval_rf(X_train, y[tr], X_test, y[te])
-
-        fold_rows.append({"outcome": outcome, "fold": fold, "model": "MERF", **merf_m})
-        fold_rows.append({"outcome": outcome, "fold": fold, "model": "RF",   **rf_m})
-
-        print(f"  [{outcome}] fold {fold}/{N_SPLITS} — "
-              f"MERF R²={merf_m['r2']:.3f}, RF R²={rf_m['r2']:.3f}")
-
-    print(f"  [{outcome}] fitting final MERF for SHAP on {len(work)} rows ...")
-    final_merf = fit_final_merf(X, y, Z, clusters.reset_index(drop=True))
-    merf_importances, merf_signed, merf_corr = shap_stats(final_merf.trained_fe_model, X)
 
     importance_rows = [
         {"outcome": outcome, "feature": feat,
+         "rf_shap_importance":   float(ri), "rf_shap_signed":   float(rs),
+         "rf_shap_corr":         float(rc),
          "merf_shap_importance": float(mi), "merf_shap_signed": float(ms),
          "merf_shap_corr":       float(mc)}
-        for feat, mi, ms, mc in zip(
+        for feat, ri, rs, rc, mi, ms, mc in zip(
             PREDICTORS,
+            rf_importances, rf_signed, rf_corr,
             merf_importances, merf_signed, merf_corr,
         )
     ]
@@ -243,11 +312,11 @@ def main():
     with pd.ExcelWriter(OUTPUT_PATH, engine="openpyxl") as writer:
         summary_df.to_excel(writer,         sheet_name="summary",          index=False)
         fold_df.to_excel(writer,            sheet_name="per_fold",         index=False)
-        importance_df.to_excel(writer,      sheet_name="importances",      index=False)
+        if not importance_df.empty:
+            importance_df.to_excel(writer,  sheet_name="importances",      index=False)
 
     print(f"\nResults written to {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":
     main()
-

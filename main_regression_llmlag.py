@@ -59,15 +59,15 @@ def shap_stats(tree_model, X):
 
 
 DATA_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\data\\sameday_after_imputation_regression.csv"
-OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\MERF_lag1_results.xlsx"
+OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\RF_MERF_lag1_results.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
 LAG_DAYS = 1
 TIME_FEATURES = ["day_index"]
 N_SPLITS = 5
-RF_N_ESTIMATORS = 30 # Reduced from 300 for SHAP speedup.
-MERF_MAX_ITER = 5 # Reduced from 20 for speedup
+RF_N_ESTIMATORS = 100 # Reduced from 300 for SHAP speedup.
+MERF_MAX_ITER = 10 # Reduced from 20 for speedup
 RANDOM_STATE = 42
 
 BEHAVIOR_VARS = [
@@ -77,7 +77,7 @@ BEHAVIOR_VARS = [
     "sleepquantity", "sleepquality",
 ]
 OUTCOMES = ["wellbeing", "mood", "anxiety", "focus"]
-TEST_OUTCOME = "wellbeing"  # Set to None to run all outcomes.
+TEST_OUTCOME = None  # Set to an outcome name, e.g. "wellbeing", for quick testing.
 
 LAGGED_BEHAVIOR_VARS = [f"{v}_lag{LAG_DAYS}" for v in BEHAVIOR_VARS]
 PREDICTORS = LAGGED_BEHAVIOR_VARS + TIME_FEATURES
@@ -150,6 +150,15 @@ def fit_final_merf(X, y, Z, clusters):
     return merf
 
 
+def fit_final_rf(X, y):
+    """Fit the final plain RF model on all available rows for SHAP."""
+    rf = RandomForestRegressor(
+        n_estimators=RF_N_ESTIMATORS, random_state=RANDOM_STATE, n_jobs=-1
+    )
+    rf.fit(X, y)
+    return rf
+
+
 def run_outcome(df, outcome):
     """GroupKFold CV for one outcome. Returns fold rows + final importances."""
     work = df[[CLUSTER_COL, outcome] + PREDICTORS].dropna().reset_index(drop=True)
@@ -178,16 +187,23 @@ def run_outcome(df, outcome):
         print(f"  [{outcome}] fold {fold}/{N_SPLITS} - "
               f"MERF R2={merf_m['r2']:.3f}, RF R2={rf_m['r2']:.3f}")
 
+    print(f"  [{outcome}] fitting final RF for SHAP on {len(work)} rows ...")
+    final_rf = fit_final_rf(X, y)
+    rf_importances, rf_signed, rf_corr = shap_stats(final_rf, X)
+
     print(f"  [{outcome}] fitting final MERF for SHAP on {len(work)} rows ...")
     final_merf = fit_final_merf(X, y, Z, clusters.reset_index(drop=True))
     merf_importances, merf_signed, merf_corr = shap_stats(final_merf.trained_fe_model, X)
 
     importance_rows = [
         {"outcome": outcome, "feature": feat,
+         "rf_shap_importance":   float(ri), "rf_shap_signed":   float(rs),
+         "rf_shap_corr":         float(rc),
          "merf_shap_importance": float(mi), "merf_shap_signed": float(ms),
          "merf_shap_corr":       float(mc)}
-        for feat, mi, ms, mc in zip(
+        for feat, ri, rs, rc, mi, ms, mc in zip(
             PREDICTORS,
+            rf_importances, rf_signed, rf_corr,
             merf_importances, merf_signed, merf_corr,
         )
     ]
