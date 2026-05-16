@@ -58,8 +58,8 @@ def shap_stats(tree_model, X):
     return mean_abs, mean_signed, np.array(corrs)
 
 
-DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
-OUTPUT_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/MERF_lag1_results.xlsx"
+DATA_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\data\\sameday_after_imputation_regression.csv"
+OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\MERF_lag1_results.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
@@ -77,6 +77,7 @@ BEHAVIOR_VARS = [
     "sleepquantity", "sleepquality",
 ]
 OUTCOMES = ["wellbeing", "mood", "anxiety", "focus"]
+TEST_OUTCOME = "wellbeing"  # Set to None to run all outcomes.
 
 LAGGED_BEHAVIOR_VARS = [f"{v}_lag{LAG_DAYS}" for v in BEHAVIOR_VARS]
 PREDICTORS = LAGGED_BEHAVIOR_VARS + TIME_FEATURES
@@ -210,9 +211,12 @@ def main():
     df = add_time_features(df)
     df = add_lagged_behaviors(df)
 
+    outcomes_to_run = [TEST_OUTCOME] if TEST_OUTCOME else OUTCOMES
+    print(f"Running outcomes: {', '.join(outcomes_to_run)}")
+
     all_folds = []
     all_importances = []
-    for outcome in OUTCOMES:
+    for outcome in outcomes_to_run:
         print(f"\n=== Outcome: {outcome} ===")
         fold_rows, imp_rows = run_outcome(df, outcome)
         all_folds.extend(fold_rows)
@@ -221,6 +225,8 @@ def main():
     fold_df = pd.DataFrame(all_folds)
     importance_df = pd.DataFrame(all_importances)
     summary_df = summarize(fold_df)
+
+    print(summary_df)
 
     with pd.ExcelWriter(OUTPUT_PATH, engine="openpyxl") as writer:
         summary_df.to_excel(writer,         sheet_name="summary",     index=False)
