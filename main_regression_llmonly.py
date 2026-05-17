@@ -46,9 +46,9 @@ from sklearn.model_selection import GroupKFold
 from statsmodels.regression.mixed_linear_model import MixedLM
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 
-DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
-OUTPUT_XLSX = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLMonly_results.xlsx"
-OUTPUT_TXT = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/LLMonly_summaries.txt"
+DATA_PATH = "C:\\Others\\EIC-Code\\00-Python\\2024-03 EMA_UV_ML\\data\\sameday_after_imputation_regression.csv"
+OUTPUT_XLSX = "C:\\Others\\EIC-Code\\00-Python\\2024-03 EMA_UV_ML\\results\\LLMonly_results.xlsx"
+OUTPUT_TXT = "C:\\Others\\EIC-Code\\00-Python\\2024-03 EMA_UV_ML\\results\\LLMonly_summaries.txt"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
