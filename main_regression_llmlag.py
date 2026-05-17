@@ -59,7 +59,7 @@ def shap_stats(tree_model, X):
 
 
 DATA_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\data\\sameday_after_imputation_regression.csv"
-OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\RF_MERF_lag1_results.xlsx"
+OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\MERF_lag1_results_v2.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
