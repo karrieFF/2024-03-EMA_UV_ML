@@ -33,6 +33,7 @@ Outputs (LLMonly_results.xlsx):
   standardized_coefficients
                         — fixed-effect estimates scaled as β * SD(x) / SD(y)
   variance_components   — σ²_b, σ², ICC, n_obs, n_groups per (outcome, model)
+  fit_diagnostics       — convergence status and warnings for each fitted model
 Also LLMonly_summaries.txt — full statsmodels summary() per (outcome, model).
 """
 
@@ -125,12 +126,16 @@ def _metrics(y_true, y_pred):
 
 def fit_lmm(X_df, y, groups):
     X_const = sm.add_constant(X_df, has_constant="add")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConvergenceWarning)
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always", ConvergenceWarning)
+        warnings.simplefilter("always", UserWarning)
         fit = MixedLM(endog=y, exog=X_const, groups=groups).fit(
             method="lbfgs", reml=True
         )
-    return fit
+    warning_messages = [
+        f"{w.category.__name__}: {w.message}" for w in caught_warnings
+    ]
+    return fit, warning_messages
 
 
 def predict_lmm(fit, X_df):
@@ -145,14 +150,19 @@ def cv_outcome_model(work, outcome, model_name, predictors):
     clusters = work[CLUSTER_COL].astype(str).reset_index(drop=True)
     gkf = GroupKFold(n_splits=N_SPLITS)
     rows = []
+    diagnostics = []
     for fold, (tr, te) in enumerate(gkf.split(X_df, y, groups=clusters), start=1):
-        fit = fit_lmm(X_df.iloc[tr], y[tr], clusters.iloc[tr])
+        fit, fit_warnings = fit_lmm(X_df.iloc[tr], y[tr], clusters.iloc[tr])
         y_pred = predict_lmm(fit, X_df.iloc[te])
         m = _metrics(y[te], y_pred)
         rows.append({"outcome": outcome, "model": model_name, "fold": fold, **m})
+        diagnostics.append(fit_diagnostics_row(
+            fit, fit_warnings, outcome, model_name, f"cv_fold_{fold}",
+            n_obs=len(tr), n_groups=clusters.iloc[tr].nunique(),
+        ))
         print(f"  [{outcome} / {model_name}] fold {fold}/{N_SPLITS} — "
               f"R²={m['r2']:.3f}  RMSE={m['rmse']:.3f}  MAE={m['mae']:.3f}")
-    return rows
+    return rows, diagnostics
 
 
 def inference_outcome_model(work, outcome, model_name, predictors):
@@ -160,7 +170,7 @@ def inference_outcome_model(work, outcome, model_name, predictors):
     y = work[outcome].to_numpy()
     clusters = work[CLUSTER_COL].astype(str).reset_index(drop=True)
 
-    fit = fit_lmm(X_df, y, clusters)
+    fit, fit_warnings = fit_lmm(X_df, y, clusters)
     ci = fit.conf_int()
 
     is_fixed = ~fit.params.index.str.contains("Group", case=False)
@@ -189,7 +199,26 @@ def inference_outcome_model(work, outcome, model_name, predictors):
         "n_obs": int(len(y)),
         "n_groups": int(clusters.nunique()),
     }])
-    return fit, coef_df, var_df
+    diag_df = pd.DataFrame([fit_diagnostics_row(
+        fit, fit_warnings, outcome, model_name, "full_inference",
+        n_obs=len(y), n_groups=clusters.nunique(),
+    )])
+    return fit, coef_df, var_df, diag_df
+
+
+def fit_diagnostics_row(fit, fit_warnings, outcome, model_name, fit_type,
+                        n_obs, n_groups):
+    """Summarize convergence status and warnings from one MixedLM fit."""
+    return {
+        "outcome": outcome,
+        "model": model_name,
+        "fit_type": fit_type,
+        "converged": bool(getattr(fit, "converged", False)),
+        "n_warnings": len(fit_warnings),
+        "warnings": " | ".join(fit_warnings),
+        "n_obs": int(n_obs),
+        "n_groups": int(n_groups),
+    }
 
 
 def standardized_coefficients(coef_df, work, outcome, predictors):
@@ -244,7 +273,7 @@ def main():
         df = add_day_index(df)
     df = add_lagged_behaviors(df)
 
-    all_folds, all_coefs, all_std_coefs, all_vars = [], [], [], []
+    all_folds, all_coefs, all_std_coefs, all_vars, all_diags = [], [], [], [], []
     summaries_text = []
 
     for outcome in OUTCOMES:
@@ -253,9 +282,13 @@ def main():
             cols_needed = [CLUSTER_COL, outcome] + predictors
             work = df[cols_needed].dropna().reset_index(drop=True)
 
-            all_folds.extend(cv_outcome_model(work, outcome, model_name, predictors))
+            fold_rows, diag_rows = cv_outcome_model(
+                work, outcome, model_name, predictors
+            )
+            all_folds.extend(fold_rows)
+            all_diags.extend(diag_rows)
 
-            fit, coef_df, var_df = inference_outcome_model(
+            fit, coef_df, var_df, diag_df = inference_outcome_model(
                 work, outcome, model_name, predictors
             )
             all_coefs.append(coef_df)
@@ -263,6 +296,7 @@ def main():
                 standardized_coefficients(coef_df, work, outcome, predictors)
             )
             all_vars.append(var_df)
+            all_diags.append(diag_df.iloc[0].to_dict())
             summaries_text.append(
                 f"\n{'='*70}\nOutcome: {outcome} | Model: {model_name}"
                 f"\n{'='*70}\n{fit.summary()}\n"
@@ -272,6 +306,7 @@ def main():
     coef_df    = pd.concat(all_coefs, ignore_index=True)
     std_coef_df = pd.concat(all_std_coefs, ignore_index=True)
     var_df     = pd.concat(all_vars, ignore_index=True)
+    diag_df    = pd.DataFrame(all_diags)
     summary_df = summarize(fold_df)
 
     with pd.ExcelWriter(OUTPUT_XLSX, engine="openpyxl") as writer:
@@ -280,6 +315,7 @@ def main():
         coef_df.to_excel(writer,    sheet_name="coefficients",        index=False)
         std_coef_df.to_excel(writer, sheet_name="standardized_coefficients", index=False)
         var_df.to_excel(writer,     sheet_name="variance_components", index=False)
+        diag_df.to_excel(writer,    sheet_name="fit_diagnostics",     index=False)
 
     with open(OUTPUT_TXT, "w") as f:
         f.write("\n".join(summaries_text))
