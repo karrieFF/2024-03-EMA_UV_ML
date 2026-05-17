@@ -30,6 +30,8 @@ Outputs (LLMonly_results.xlsx):
   summary               — mean ± SD of RMSE/MAE/R² per (outcome, model)
   per_fold              — raw fold-level metrics per (outcome, model)
   coefficients          — fixed-effect estimates/SE/z/p/CI per (outcome, model, term)
+  standardized_coefficients
+                        — fixed-effect estimates scaled as β * SD(x) / SD(y)
   variance_components   — σ²_b, σ², ICC, n_obs, n_groups per (outcome, model)
 Also LLMonly_summaries.txt — full statsmodels summary() per (outcome, model).
 """
@@ -190,6 +192,39 @@ def inference_outcome_model(work, outcome, model_name, predictors):
     return fit, coef_df, var_df
 
 
+def standardized_coefficients(coef_df, work, outcome, predictors):
+    """Convert raw fixed effects to standardized coefficients.
+
+    Standardized beta is beta_raw * SD(x) / SD(y), computed after derived
+    predictors (_wp/_bp and lagged _wp/_bp) have been created. The intercept
+    is omitted because it is not meaningful as a standardized effect size.
+    """
+    y_sd = work[outcome].std(ddof=0)
+    rows = []
+    for _, row in coef_df.iterrows():
+        term = row["term"]
+        if term == "const" or term not in predictors:
+            continue
+
+        x_sd = work[term].std(ddof=0)
+        scale = x_sd / y_sd if y_sd > 0 and x_sd > 0 else np.nan
+        rows.append({
+            "outcome": row["outcome"],
+            "model": row["model"],
+            "term": term,
+            "std_estimate": row["estimate"] * scale,
+            "std_error": row["std_error"] * scale,
+            "z": row["z"],
+            "p_value": row["p_value"],
+            "std_ci_low": row["ci_low"] * scale,
+            "std_ci_high": row["ci_high"] * scale,
+            "raw_estimate": row["estimate"],
+            "predictor_sd": x_sd,
+            "outcome_sd": y_sd,
+        })
+    return pd.DataFrame(rows)
+
+
 def summarize(fold_df):
     return (fold_df.groupby(["outcome", "model"])
                    .agg(rmse_mean=("rmse", "mean"), rmse_sd=("rmse", "std"),
@@ -209,7 +244,7 @@ def main():
         df = add_day_index(df)
     df = add_lagged_behaviors(df)
 
-    all_folds, all_coefs, all_vars = [], [], []
+    all_folds, all_coefs, all_std_coefs, all_vars = [], [], [], []
     summaries_text = []
 
     for outcome in OUTCOMES:
@@ -224,6 +259,9 @@ def main():
                 work, outcome, model_name, predictors
             )
             all_coefs.append(coef_df)
+            all_std_coefs.append(
+                standardized_coefficients(coef_df, work, outcome, predictors)
+            )
             all_vars.append(var_df)
             summaries_text.append(
                 f"\n{'='*70}\nOutcome: {outcome} | Model: {model_name}"
@@ -232,6 +270,7 @@ def main():
 
     fold_df    = pd.DataFrame(all_folds)
     coef_df    = pd.concat(all_coefs, ignore_index=True)
+    std_coef_df = pd.concat(all_std_coefs, ignore_index=True)
     var_df     = pd.concat(all_vars, ignore_index=True)
     summary_df = summarize(fold_df)
 
@@ -239,6 +278,7 @@ def main():
         summary_df.to_excel(writer, sheet_name="summary",             index=False)
         fold_df.to_excel(writer,    sheet_name="per_fold",            index=False)
         coef_df.to_excel(writer,    sheet_name="coefficients",        index=False)
+        std_coef_df.to_excel(writer, sheet_name="standardized_coefficients", index=False)
         var_df.to_excel(writer,     sheet_name="variance_components", index=False)
 
     with open(OUTPUT_TXT, "w") as f:
