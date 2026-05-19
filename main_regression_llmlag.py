@@ -58,8 +58,8 @@ def shap_stats(tree_model, X):
     return mean_abs, mean_signed, np.array(corrs)
 
 
-DATA_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\data\\sameday_after_imputation_regression.csv"
-OUTPUT_PATH = "C:\\Code\\2024-03-EMA_UV_ML\\results\\MERF_lag1_results_v2.xlsx"
+DATA_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/data/sameday_after_imputation_regression.csv"
+OUTPUT_PATH = "/Users/karrie/Code/2024-03-EMA_UV_ML/results/MERF_lag1_results_v2.xlsx"
 
 CLUSTER_COL = "Study ID"
 TIME_COL = "time"
@@ -76,7 +76,7 @@ BEHAVIOR_VARS = [
     "liquor", "marijuana", "tobacco",
     "sleepquantity", "sleepquality",
 ]
-OUTCOMES = ["wellbeing", "mood", "anxiety", "focus"]
+OUTCOMES = ["focus"] #"wellbeing", "mood", "anxiety", 
 TEST_OUTCOME = None  # Set to an outcome name, e.g. "wellbeing", for quick testing.
 
 LAGGED_BEHAVIOR_VARS = [f"{v}_lag{LAG_DAYS}" for v in BEHAVIOR_VARS]
