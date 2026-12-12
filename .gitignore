@@ -1,0 +1,14 @@
+# Local research data, notebooks, and generated results
+/data/
+/notebooks/
+/results/
+*.ipynb
+.ipynb_checkpoints/
+
+# Local environment and generated Python files
+.venv/
+__pycache__/
+*.py[cod]
+
+# macOS metadata
+.DS_Store

@@ -9,13 +9,19 @@ This repository contains preprocessing, regression, classification, mixed-effect
 
 The core predictors are daily behavior variables such as exercise, meals, water intake, phone screen time, social behavior, gratitude, substance use, and sleep quantity/quality.
 
+This repository tracks source code and documentation. Research data (`data/`),
+notebooks (`notebooks/` and all `*.ipynb` files), and generated results (`results/`)
+are kept locally and excluded from Git by `.gitignore`. They are not included in
+new checkouts. Local Python environments, caches, and macOS metadata are also ignored.
+
+These ignore rules apply to future commits; they do not remove files from earlier
+commits or copies already pushed to GitHub.
+
 ## Repository Structure
 
 ```text
 .
-├── data/                         # Processed and imputed analysis datasets
-├── notebooks/                    # Exploratory notebooks and plotting workflows
-├── results/                      # Model outputs, summaries, SHAP values, and comparisons
+├── .gitignore                    # Excludes local research files and environment artifacts
 ├── comparison.py                 # Generic model comparison helpers
 ├── preprocessing.py              # Data type conversion, missingness, and imputation helpers
 ├── data_manipulation.py          # Data preparation utilities
@@ -31,9 +37,10 @@ The core predictors are daily behavior variables such as exercise, meals, water 
 └── LLM.R                         # R implementation/reference for linear mixed models
 ```
 
-## Data Files
+## Local Data Files
 
-Important processed datasets live in `data/`:
+Supply the required processed datasets locally in `data/` before running analyses.
+The datasets are not distributed with this repository. Expected filenames include:
 
 - `sameday_after_imputation_regression.csv`: main same-day regression dataset with `Study ID`, `time`, demographics, outcomes, and behavior variables.
 - `sameday_after_imputation.csv`: same-day imputed dataset used by earlier comparison workflows.
@@ -129,9 +136,10 @@ The non-standardized version is:
 python3 "main_regression_llmonly_no standardize.py"
 ```
 
-## Results
+## Local Results
 
-Common result files include:
+Analysis outputs are written to the local, ignored `results/` directory and are not
+distributed with this repository. Common result files include:
 
 - `results/model_comparison_sameday_regression.csv`: same-day regression benchmark results from earlier `train_test_split` workflows.
 - `results/model_comparsion_previous1day_classification2.csv`: previous-day classification benchmark results.
@@ -142,6 +150,18 @@ Common result files include:
 - `results/LLMonly_summaries_standard.txt`: mixed-model summaries with standardized coefficient output.
 
 ## Setup
+
+Create the local input and output directories, then supply the required datasets
+listed above in `data/`:
+
+```bash
+mkdir -p data results
+```
+
+Several scripts currently use absolute paths under
+`/Users/karrie/Code/2024-03-EMA_UV_ML`. Before running them from another location,
+update their input and output path settings to point to your local `data/` and
+`results/` directories (including paths in `LLM.R` if using R).
 
 Create and activate a Python environment:
 
@@ -156,7 +176,7 @@ Install the main Python dependencies:
 pip install pandas numpy scikit-learn statsmodels openpyxl shap merf
 ```
 
-For notebooks and plotting, you may also want:
+For plotting or your own local notebooks, you may also want:
 
 ```bash
 pip install jupyter matplotlib seaborn
